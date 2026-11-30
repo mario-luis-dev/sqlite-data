@@ -47,6 +47,11 @@
     private let startTask = LockIsolated<Task<Void, Never>?>(nil)
     private let startup = LockIsolated(Startup())
     private let quotaExceeded = LockIsolated([CKDatabase.Scope.private: false, .shared: false])
+    /// The settling of the deletions CloudKit refused last (see `settleRefusedDeletions`).
+    private let refusedDeletionsTask = LockIsolated<Task<Void, Never>?>(nil)
+    /// The roots of refused deletions sent again although nothing was found under them (see
+    /// `settleLostDeletions`). Each is sent that way once; after that it waits for a start.
+    private let refusedDeletionsSentBlind = LockIsolated<Set<String>>([])
     #if DEBUG && canImport(DeveloperToolsSupport)
       private let previewTimerTask = LockIsolated<Task<Void, Never>?>(nil)
     #endif
@@ -629,6 +634,11 @@
       return Task {}
     }
 
+    /// Waits until the deletions CloudKit refused so far are settled.
+    package func refusedDeletionsSettled() async {
+      await refusedDeletionsTask.withValue(\.self)?.value
+    }
+
     /// Waits until the sync engines being created, if any, are in place or thrown away.
     func engineCreation() async {
       _ = await startup.withValue { $0.pending?.creation }?.value
@@ -1099,7 +1109,8 @@
     /// Settles the local deletions that are missing from the queue.
     ///
     /// The queue lives in CKSyncEngine's saved state, which can be lost, or saved before a
-    /// deletion was queued, and a deletion missing from it is never sent. A deletion is what the
+    /// deletion was queued, and a deletion missing from it is never sent. A deletion CloudKit
+    /// refused is missing from it too (see `settleRefusedDeletions`). A deletion is what the
     /// person asked for, so it is sent all the same, once a fetch has brought in the other
     /// devices' changes, even when another device carried on with what it deleted meanwhile. Each
     /// deletion (a flagged record with the flagged records under it, all taken by one local
@@ -1114,7 +1125,18 @@
     /// * A record no longer on the server needs nothing more, and neither does one that never
     ///   reached it.
     /// * When iCloud can't be reached, it waits for the next start.
-    private func settleLostDeletions(recordNames: [String]) async throws {
+    /// * A deletion the person took back meanwhile (the row was written again with the same
+    ///   primary key, as a backup restore or an import does, which clears the flag) is left alone,
+    ///   and so is what other devices added under it.
+    ///
+    /// - Parameter afterRefusal: Whether CloudKit just refused these deletions. One under which
+    ///   nothing was found (another device added a record this device can't see, such as one of
+    ///   a table a newer version added) is sent again only once until the engine starts again,
+    ///   so that it isn't sent over and over: it waits, flagged, for the next start.
+    private func settleLostDeletions(
+      recordNames: [String],
+      afterRefusal: Bool = false
+    ) async throws {
       let runningEngines = runningSyncEngines()
       let queuedDeletionRecordIDs = Set(
         ((runningEngines?.private.state.pendingRecordZoneChanges ?? [])
@@ -1216,38 +1238,82 @@
         }
         return recordName
       }
-      var deletedRecordNames: Set<String> = []
-      var resentRecordNames: [String] = []
-      for deletion in Dictionary(grouping: lostMetadata, by: { deletedRoot(of: $0.recordName) })
-        .values
-      {
+      // NB: The local deletion each record goes with, by the name of its root.
+      var rootByRecordName: [String: String] = [:]
+      var resentRecordNamesByRoot: [String: [String]] = [:]
+      for (root, deletion) in Dictionary(
+        grouping: lostMetadata,
+        by: { deletedRoot(of: $0.recordName) }
+      ) {
         guard !deletion.contains(where: { uncheckedRecordNames.contains($0.recordName) })
         else { continue }
-        deletedRecordNames.formUnion(deletion.map(\.recordName))
-        resentRecordNames.append(
-          contentsOf: deletion.map(\.recordName).filter { serverRecordsByName[$0] != nil }
-        )
+        for metadata in deletion {
+          rootByRecordName[metadata.recordName] = root
+        }
+        resentRecordNamesByRoot[root] =
+          deletion.map(\.recordName).filter { serverRecordsByName[$0] != nil }
       }
 
       // NB: Records under records under the deleted ones go too, at every level.
       var recordsUnderDeletions: [CKRecord] = []
       var remainingWaitingRecords = waitingRecords
       while true {
-        let (under, rest) = remainingWaitingRecords.reduce(into: ([CKRecord](), [CKRecord]())) {
-          if parentRecordNames(of: $1).isDisjoint(with: deletedRecordNames) {
-            $0.1.append($1)
+        var under: [CKRecord] = []
+        var rest: [CKRecord] = []
+        for record in remainingWaitingRecords {
+          if let root = parentRecordNames(of: record).lazy.compactMap({ rootByRecordName[$0] })
+            .first
+          {
+            rootByRecordName[record.recordID.recordName] = root
+            under.append(record)
           } else {
-            $0.0.append($1)
+            rest.append(record)
           }
         }
         guard !under.isEmpty
         else { break }
         recordsUnderDeletions.append(contentsOf: under)
-        deletedRecordNames.formUnion(under.map(\.recordID.recordName))
         remainingWaitingRecords = rest
       }
 
-      try await userDatabase.write { [goneRecordNames, resentRecordNames] db in
+      // NB: A refused deletion is sent again when records under it were found, which this
+      //     settling deletes with it. When none were, it is sent again once: the record under it
+      //     may be gone since. After that, it waits for the next start.
+      if afterRefusal {
+        let rootsWithRecordsUnder = Set(
+          recordsUnderDeletions.compactMap { rootByRecordName[$0.recordID.recordName] }
+        )
+        let roots = Array(resentRecordNamesByRoot.keys)
+        let heldRoots = refusedDeletionsSentBlind.withValue { sentBlind -> [String] in
+          var heldRoots: [String] = []
+          for root in roots {
+            if rootsWithRecordsUnder.contains(root) {
+              sentBlind.remove(root)
+            } else if sentBlind.contains(root) {
+              heldRoots.append(root)
+            } else {
+              sentBlind.insert(root)
+            }
+          }
+          return heldRoots
+        }
+        for root in heldRoots {
+          resentRecordNamesByRoot[root] = []
+        }
+      }
+      let resentRecordNames = resentRecordNamesByRoot.values.flatMap { $0 }
+
+      let deletedRecordsMetadata = try await userDatabase.write {
+        [goneRecordNames, resentRecordNames, recordsUnderDeletions, rootByRecordName] db in
+        // NB: Read before anything here changes a flag: the deletions the person hasn't taken
+        //     back. Records under the others stay.
+        let stillDeletedRoots = Set(
+          try SyncMetadata
+            .where { $0.recordName.in(Array(Set(rootByRecordName.values))) && $0._isDeleted }
+            .select(\.recordName)
+            .fetchAll(db)
+        )
+
         try SyncMetadata
           .where { $0.recordName.in(goneRecordNames) && $0._isDeleted }
           .delete()
@@ -1280,8 +1346,46 @@
           syncEngines.private.state.add(pendingRecordZoneChanges: privateChanges)
           syncEngines.shared.state.add(pendingRecordZoneChanges: sharedChanges)
         }
+
+        return try markRecordsNotOnDeviceDeleted(
+          recordsUnderDeletions.filter {
+            rootByRecordName[$0.recordID.recordName].map(stillDeletedRoots.contains) ?? false
+          },
+          db: db
+        )
       }
-      try await deleteRecordsNotOnDevice(recordsUnderDeletions)
+      queueDeletionsOfRecordsNotOnDevice(deletedRecordsMetadata)
+    }
+
+    /// Settles local deletions CloudKit refused because another record points at the deleted one
+    /// as its parent ("Record delete would violate validating reference"), and deletions missing
+    /// from the queue that records just fetched wait under (see `settleDeletionsWaitedOn`).
+    ///
+    /// Another device added a record under the deleted one that this device hadn't fetched. The
+    /// deletion wins: its metadata stays flagged, so that no fetch brings the record back, and it
+    /// is settled as a deletion missing from the queue (see `settleLostDeletions`), on a task of
+    /// its own: it fetches, which a sync engine can't do while it waits for the handling of one
+    /// of its events.
+    ///
+    /// The task is detached. A task created in an event callback inherits its context, and
+    /// `CKSyncEngine` traps when that task awaits `fetchChanges` ("BUG IN CLIENT OF CLOUDKIT:
+    /// Cannot await a call into CKSyncEngine from within a delegate callback [...] Try performing
+    /// this in a detached Task."): seen on iCloud on 2026-11-30, the first time a deletion was
+    /// refused. It keeps the dependencies of the caller.
+    private func settleRefusedDeletions(recordNames: [String]) {
+      withEscapedDependencies { dependencies in
+        refusedDeletionsTask.withValue { task in
+          let previousTask = task
+          task = Task.detached {
+            await previousTask?.value
+            await dependencies.yield {
+              await withErrorReporting(.sqliteDataCloudKitFailure) {
+                try await self.settleLostDeletions(recordNames: recordNames, afterRefusal: true)
+              }
+            }
+          }
+        }
+      }
     }
 
     /// Deletes records in iCloud that have no row on this device, as `didDelete` deletes one that
@@ -1292,40 +1396,55 @@
     /// longer waits for a parent.
     private func deleteRecordsNotOnDevice(_ records: [CKRecord]) async throws {
       let deletedMetadata = try await userDatabase.write { db in
-        var deletedMetadata: [SyncMetadata] = []
-        for record in records {
-          guard let recordPrimaryKey = record.recordID.recordPrimaryKey
-          else { continue }
-          try SyncMetadata.insert {
-            SyncMetadata(
-              recordPrimaryKey: recordPrimaryKey,
-              recordType: record.recordType,
-              zoneName: record.recordID.zoneID.zoneName,
-              ownerName: record.recordID.zoneID.ownerName,
-              parentRecordPrimaryKey: record.parent?.recordID.recordPrimaryKey,
-              parentRecordType: record.parent?.recordID.tableName,
-              lastKnownServerRecord: record,
-              _lastKnownServerRecordAllFields: record,
-              share: nil,
-              userModificationTime: record.userModificationTime
-            )
-          } onConflict: {
-            ($0.recordPrimaryKey, $0.recordType)
-          } doUpdate: {
-            $0.setLastKnownServerRecord(record)
-          }
-          .execute(db)
-          try SyncMetadata
-            .find(record.recordID)
-            .update { $0._isDeleted = true }
-            .execute(db)
-          try UnsyncedRecordID.find(record.recordID).delete().execute(db)
-          if let metadata = try SyncMetadata.find(record.recordID).fetchOne(db) {
-            deletedMetadata.append(metadata)
-          }
-        }
-        return deletedMetadata
+        try markRecordsNotOnDeviceDeleted(records, db: db)
       }
+      queueDeletionsOfRecordsNotOnDevice(deletedMetadata)
+    }
+
+    /// Flags the metadata of records that have no row on this device as deleted locally, the
+    /// first half of `deleteRecordsNotOnDevice`, in a write that may check other things first.
+    private func markRecordsNotOnDeviceDeleted(
+      _ records: [CKRecord],
+      db: Database
+    ) throws -> [SyncMetadata] {
+      var deletedMetadata: [SyncMetadata] = []
+      for record in records {
+        guard let recordPrimaryKey = record.recordID.recordPrimaryKey
+        else { continue }
+        try SyncMetadata.insert {
+          SyncMetadata(
+            recordPrimaryKey: recordPrimaryKey,
+            recordType: record.recordType,
+            zoneName: record.recordID.zoneID.zoneName,
+            ownerName: record.recordID.zoneID.ownerName,
+            parentRecordPrimaryKey: record.parent?.recordID.recordPrimaryKey,
+            parentRecordType: record.parent?.recordID.tableName,
+            lastKnownServerRecord: record,
+            _lastKnownServerRecordAllFields: record,
+            share: nil,
+            userModificationTime: record.userModificationTime
+          )
+        } onConflict: {
+          ($0.recordPrimaryKey, $0.recordType)
+        } doUpdate: {
+          $0.setLastKnownServerRecord(record)
+        }
+        .execute(db)
+        try SyncMetadata
+          .find(record.recordID)
+          .update { $0._isDeleted = true }
+          .execute(db)
+        try UnsyncedRecordID.find(record.recordID).delete().execute(db)
+        if let metadata = try SyncMetadata.find(record.recordID).fetchOne(db) {
+          deletedMetadata.append(metadata)
+        }
+      }
+      return deletedMetadata
+    }
+
+    /// Queues the deletions of records flagged by `markRecordsNotOnDeviceDeleted`, once its write
+    /// is committed.
+    private func queueDeletionsOfRecordsNotOnDevice(_ deletedMetadata: [SyncMetadata]) {
       for metadata in deletedMetadata {
         didDelete(
           recordName: metadata.recordName,
@@ -2448,6 +2567,44 @@
         deletedRecordNames: Set(deletions.map(\.recordID.recordName)),
         syncEngine: syncEngine
       )
+      await settleDeletionsWaitedOn(modifications)
+    }
+
+    /// Settles the local deletions that records this fetch delivered wait under.
+    ///
+    /// A deletion CloudKit refused waits, flagged, when nothing was found under it: the records
+    /// another device added under it hadn't reached this device (see `settleLostDeletions`).
+    /// `CKSyncEngine` fetches only when it learns of changes, which an explicit `fetchChanges`
+    /// doesn't make it do: on 2026-11-30 a simulator's engine reached iCloud once in half an
+    /// hour, through starts and fetches, the refused deletion's own included. So those records
+    /// can arrive in any later fetch. They wait there for their deleted parent, and the deletion is
+    /// settled then (see `settleRefusedDeletions`). One whose deletion is still queued is left to
+    /// it: `settleLostDeletions` settles only deletions missing from the queue.
+    private func settleDeletionsWaitedOn(_ records: [CKRecord]) async {
+      guard !records.isEmpty
+      else { return }
+      let flaggedParentRecordNames =
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await metadatabase.read { db -> [String] in
+            let waitingRecordNames = Set(
+              try UnsyncedRecordID.findAll(records.map(\.recordID)).fetchAll(db).map(\.recordName)
+            )
+            let parentRecordNames = records
+              .filter { waitingRecordNames.contains($0.recordID.recordName) }
+              .reduce(into: Set<String>()) { $0.formUnion(self.parentRecordNames(of: $1)) }
+            guard !parentRecordNames.isEmpty
+            else { return [] }
+            return
+              try SyncMetadata
+              .where { $0.recordName.in(Array(parentRecordNames)) && $0._isDeleted }
+              .select(\.recordName)
+              .fetchAll(db)
+          }
+        }
+        ?? []
+      guard !flaggedParentRecordNames.isEmpty
+      else { return }
+      settleRefusedDeletions(recordNames: flaggedParentRecordNames)
     }
 
     /// Settles the records whose rows a fetched deletion took along on this device.
@@ -2809,19 +2966,19 @@
         }
       }
 
-      let enqueuedUnsyncedRecordID =
+      let refusedDeletionRecordIDs: Set<CKRecord.ID> =
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await userDatabase.write { db in
-            var enqueuedUnsyncedRecordID = false
+            var refusedDeletionRecordIDs: Set<CKRecord.ID> = []
             for (failedRecordID, error) in failedRecordDeletes {
               switch error.code {
               case .referenceViolation:
-                enqueuedUnsyncedRecordID = true
-                try UnsyncedRecordID.insert {
-                  UnsyncedRecordID(recordID: failedRecordID)
-                } onConflictDoUpdate: { _ in
-                }
-                .execute(db)
+                // NB: Another device added a record under this one, which this device hasn't
+                //     fetched: CloudKit refuses to delete a record while another one points at it
+                //     as its parent. The deletion wins (see 'settleRefusedDeletions'). It leaves
+                //     the queue, and its metadata stays flagged, so that no fetch writes the
+                //     record back meanwhile.
+                refusedDeletionRecordIDs.insert(failedRecordID)
                 syncEngine.state.remove(pendingRecordZoneChanges: [.deleteRecord(failedRecordID)])
                 break
               case .batchRequestFailed:
@@ -2850,8 +3007,8 @@
             //     leave it now. A failed deletion stays queued only when CloudKit retries its error
             //     (CKSyncEngine keeps those pending) or when it was queued again above; any other
             //     failure drops it, so its metadata goes as well and a later fetch of the record can
-            //     bring the row back, as it did before deletions kept their metadata. A reference
-            //     violation drops its metadata too, before the record is fetched again below.
+            //     bring the row back, as it did before deletions kept their metadata. A deletion
+            //     refused with a reference violation keeps its metadata: it is settled below.
             let queuedRecordZoneChanges =
               failedRecordDeletes.isEmpty
               ? []
@@ -2862,7 +3019,8 @@
                 let staysQueued =
                   queuedRecordZoneChanges.contains(.deleteRecord(failedRecordID))
                   && Self.queuedDeletionErrorCodes.contains(error.code)
-                return staysQueued ? nil : failedRecordID
+                return staysQueued || refusedDeletionRecordIDs.contains(failedRecordID)
+                  ? nil : failedRecordID
               }
             try removeDeletionMetadata(for: finishedDeletionRecordIDs, db: db)
             if !deletedRecordIDs.isEmpty {
@@ -2876,12 +3034,12 @@
                 .update { $0.setLastKnownServerRecord(nil) }
                 .execute(db)
             }
-            return enqueuedUnsyncedRecordID
+            return refusedDeletionRecordIDs
           }
         }
-        ?? false
-      if enqueuedUnsyncedRecordID {
-        await handleFetchedRecordZoneChanges(syncEngine: syncEngine)
+        ?? []
+      if !refusedDeletionRecordIDs.isEmpty {
+        settleRefusedDeletions(recordNames: refusedDeletionRecordIDs.map { $0.recordName })
       }
 
       await updateQuotaExceeded(

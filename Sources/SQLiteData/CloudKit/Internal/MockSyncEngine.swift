@@ -11,6 +11,10 @@
     package let state: MockSyncEngineState
     package let _fetchChangesScopes = LockIsolated<[CKSyncEngine.FetchChangesOptions.Scope]>([])
     package let _acceptedShareMetadata = LockIsolated<Set<ShareMetadata>>([])
+    /// Whether `fetchChanges` delivers nothing, as `CKSyncEngine` does when it hasn't learned of
+    /// changes on the server: measured on a simulator on 2026-11-30, where neither starts nor
+    /// explicit fetches reached iCloud for half an hour.
+    package let _fetchesNothing = LockIsolated(false)
 
     package init(
       database: MockCloudDatabase,
@@ -26,11 +30,44 @@
       database.databaseScope
     }
 
+    /// Whether the current task runs inside one of the engine's event callbacks, or a task
+    /// created there (a task inherits it).
+    ///
+    /// `CKSyncEngine` traps when such a task awaits `fetchChanges` or `sendChanges`: "BUG IN CLIENT
+    /// OF CLOUDKIT: Cannot await a call into CKSyncEngine from within a delegate callback if that
+    /// function will end up calling back into the delegate [...] Try performing this in a detached
+    /// Task." (seen on iCloud on 2026-11-30). The mock reports it the same way.
+    @TaskLocal package static var isInEventCallback = false
+
+    private static func reportCallFromEventCallback(
+      _ function: StaticString,
+      fileID: StaticString = #fileID,
+      filePath: StaticString = #filePath,
+      line: UInt = #line,
+      column: UInt = #column
+    ) {
+      guard isInEventCallback
+      else { return }
+      reportIssue(
+        """
+        '\(function)' was awaited from within a sync engine event callback, which CKSyncEngine \
+        traps on. Call it from a detached task.
+        """,
+        fileID: fileID,
+        filePath: filePath,
+        line: line,
+        column: column
+      )
+    }
+
     package func acceptShare(metadata: ShareMetadata) {
       _ = _acceptedShareMetadata.withValue { $0.insert(metadata) }
     }
 
     package func fetchChanges(_ options: CKSyncEngine.FetchChangesOptions) async throws {
+      Self.reportCallFromEventCallback("fetchChanges")
+      guard !_fetchesNothing.value
+      else { return }
       let modifications: [CKRecord]
       let zoneIDs: [CKRecordZone.ID]
       switch options.scope {
@@ -78,13 +115,16 @@
         $0.changeTag = modifications.compactMap(\._recordChangeTag).max() ?? $0.changeTag
       }
 
-      await parentSyncEngine.handleEvent(
-        .fetchedRecordZoneChanges(modifications: modifications, deletions: deletions),
-        syncEngine: self
-      )
+      await Self.$isInEventCallback.withValue(true) {
+        await parentSyncEngine.handleEvent(
+          .fetchedRecordZoneChanges(modifications: modifications, deletions: deletions),
+          syncEngine: self
+        )
+      }
     }
 
     package func sendChanges(_ options: CKSyncEngine.SendChangesOptions) async throws {
+      Self.reportCallFromEventCallback("sendChanges")
       if !state.pendingDatabaseChanges.isEmpty {
         try await parentSyncEngine.processPendingDatabaseChanges(scope: database.databaseScope)
       }
@@ -350,16 +390,18 @@
 
       return SendRecordsCallback {
         [savedRecords, failedRecordSaves, deletedRecordIDs, failedRecordDeletes] in
-        await syncEngine.parentSyncEngine
-          .handleEvent(
-            .sentRecordZoneChanges(
-              savedRecords: savedRecords,
-              failedRecordSaves: failedRecordSaves,
-              deletedRecordIDs: deletedRecordIDs,
-              failedRecordDeletes: failedRecordDeletes
-            ),
-            syncEngine: syncEngine
-          )
+        await MockSyncEngine.$isInEventCallback.withValue(true) {
+          await syncEngine.parentSyncEngine
+            .handleEvent(
+              .sentRecordZoneChanges(
+                savedRecords: savedRecords,
+                failedRecordSaves: failedRecordSaves,
+                deletedRecordIDs: deletedRecordIDs,
+                failedRecordDeletes: failedRecordDeletes
+              ),
+              syncEngine: syncEngine
+            )
+        }
       }
     }
 
@@ -473,16 +515,18 @@
 
       syncEngine.state.remove(pendingDatabaseChanges: changes.savedZones.map { .saveZone($0) })
       syncEngine.state.remove(pendingDatabaseChanges: changes.deletedZoneIDs.map { .deleteZone($0) })
-      await syncEngine.parentSyncEngine
-        .handleEvent(
-          .sentDatabaseChanges(
-            savedZones: changes.savedZones,
-            failedZoneSaves: changes.failedZoneSaves,
-            deletedZoneIDs: changes.deletedZoneIDs,
-            failedZoneDeletes: changes.failedZoneDeletes
-          ),
-          syncEngine: syncEngine
-        )
+      await MockSyncEngine.$isInEventCallback.withValue(true) {
+        await syncEngine.parentSyncEngine
+          .handleEvent(
+            .sentDatabaseChanges(
+              savedZones: changes.savedZones,
+              failedZoneSaves: changes.failedZoneSaves,
+              deletedZoneIDs: changes.deletedZoneIDs,
+              failedZoneDeletes: changes.failedZoneDeletes
+            ),
+            syncEngine: syncEngine
+          )
+      }
     }
 
     package var `private`: MockSyncEngine {

@@ -246,7 +246,9 @@
       // * Local client deletes a list
       // * At the same time, remote adds a reminder to that list.
       // * Local data is sync'd first, then remote data syncs.
-      // => Deletion is rejected and the list and reminder are sync'd to local client.
+      // => CloudKit refuses the deletion while the reminder points at the list. The deletion
+      //    wins: the list never comes back, the reminder is deleted too, and the list's deletion
+      //    is sent again with it (see 'RefusedDeletionTests').
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       @Test func deleteList_RemoteAddsReminderToList() async throws {
         try await userDatabase.userWrite { db in
@@ -280,32 +282,20 @@
           return try syncEngine.modifyRecords(scope: .private, saving: [reminderRecord])
         }
         try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await userDatabase.read { db in
+          try #expect(RemindersList.all.fetchCount(db) == 0)
+        }
+        await syncEngine.refusedDeletionsSettled()
         await modifications.notify()
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        await syncEngine.refusedDeletionsSettled()
 
         assertInlineSnapshot(of: container, as: .customDump) {
           """
           MockCloudContainer(
             privateCloudDatabase: MockCloudDatabase(
               databaseScope: .private,
-              storage: [
-                [0]: CKRecord(
-                  recordID: CKRecord.ID(1:reminders/zone/__defaultOwner__),
-                  recordType: "reminders",
-                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
-                  share: nil,
-                  id: 1,
-                  remindersListID: 1,
-                  title: "Get milk"
-                ),
-                [1]: CKRecord(
-                  recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__),
-                  recordType: "remindersLists",
-                  parent: nil,
-                  share: nil,
-                  id: 1,
-                  title: "Personal"
-                )
-              ]
+              storage: []
             ),
             sharedCloudDatabase: MockCloudDatabase(
               databaseScope: .shared,
@@ -316,19 +306,16 @@
         }
 
         try await userDatabase.read { db in
-          try #expect(
-            Reminder.all.fetchAll(db) == [Reminder(id: 1, title: "Get milk", remindersListID: 1)]
-          )
-          try #expect(
-            RemindersList.all.fetchAll(db) == [RemindersList(id: 1, title: "Personal")]
-          )
+          try #expect(Reminder.all.fetchCount(db) == 0)
+          try #expect(RemindersList.all.fetchCount(db) == 0)
         }
       }
 
       // * Local client deletes a list
       // * At the same time, remote adds a reminder to that list.
       // * Remote data is sync'd first, then local data syncs.
-      // => Deletion is rejected and the list and reminder are sync'd to local client.
+      // => Same as above: the reminder waits on this device for its list, the deletion is refused,
+      //    and both are deleted.
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       @Test func deleteList_RemoteAddsReminderToList_Variation() async throws {
         try await userDatabase.userWrite { db in
@@ -363,31 +350,19 @@
         }
         await modifications.notify()
         try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await userDatabase.read { db in
+          try #expect(RemindersList.all.fetchCount(db) == 0)
+        }
+        await syncEngine.refusedDeletionsSettled()
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        await syncEngine.refusedDeletionsSettled()
 
         assertInlineSnapshot(of: container, as: .customDump) {
           """
           MockCloudContainer(
             privateCloudDatabase: MockCloudDatabase(
               databaseScope: .private,
-              storage: [
-                [0]: CKRecord(
-                  recordID: CKRecord.ID(1:reminders/zone/__defaultOwner__),
-                  recordType: "reminders",
-                  parent: CKReference(recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__)),
-                  share: nil,
-                  id: 1,
-                  remindersListID: 1,
-                  title: "Get milk"
-                ),
-                [1]: CKRecord(
-                  recordID: CKRecord.ID(1:remindersLists/zone/__defaultOwner__),
-                  recordType: "remindersLists",
-                  parent: nil,
-                  share: nil,
-                  id: 1,
-                  title: "Personal"
-                )
-              ]
+              storage: []
             ),
             sharedCloudDatabase: MockCloudDatabase(
               databaseScope: .shared,
@@ -398,12 +373,8 @@
         }
 
         try await userDatabase.read { db in
-          try #expect(
-            Reminder.all.fetchAll(db) == [Reminder(id: 1, title: "Get milk", remindersListID: 1)]
-          )
-          try #expect(
-            RemindersList.all.fetchAll(db) == [RemindersList(id: 1, title: "Personal")]
-          )
+          try #expect(Reminder.all.fetchCount(db) == 0)
+          try #expect(RemindersList.all.fetchCount(db) == 0)
         }
       }
 
